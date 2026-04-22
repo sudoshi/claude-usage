@@ -10,6 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlsplit
 
 DB_PATH = Path.home() / ".claude" / "usage.db"
 REQUEST_TIMEOUT_SECONDS = 15
@@ -971,12 +972,16 @@ class DashboardHandler(BaseHTTPRequestHandler):
     def do_HEAD(self):
         self.do_GET()
 
+    def _request_path(self):
+        return urlsplit(self.path).path or "/"
+
     def do_GET(self):
+        request_path = self._request_path()
         db_path = getattr(self.server, "db_path", DB_PATH)
-        if self.path in ("/", "/index.html"):
+        if request_path in ("/", "/index.html"):
             self._send_html(200, HTML_TEMPLATE)
 
-        elif self.path == "/api/data":
+        elif request_path == "/api/data":
             data = get_dashboard_data(db_path=db_path)
             status = 503 if data.get("error", "").startswith("Database unavailable:") else 200
             self._send_json(status, data)
@@ -985,7 +990,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
             self._send_bytes(404, "text/plain; charset=utf-8", b"Not found")
 
     def do_POST(self):
-        if self.path == "/api/rescan":
+        request_path = self._request_path()
+        if request_path == "/api/rescan":
             db_path = getattr(self.server, "db_path", DB_PATH)
             projects_dir = getattr(self.server, "projects_dir", None)
             lock = getattr(self.server, "rescan_lock", None)
