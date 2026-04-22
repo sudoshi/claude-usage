@@ -2,7 +2,9 @@
 
 import json
 import os
+import shutil
 import sqlite3
+import socket
 import tempfile
 import threading
 import unittest
@@ -10,12 +12,7 @@ import urllib.request
 from pathlib import Path
 
 from scanner import get_db, init_db, upsert_sessions, insert_turns
-from dashboard import get_dashboard_data, DashboardHandler, HTML_TEMPLATE
-
-try:
-    from http.server import HTTPServer
-except ImportError:
-    HTTPServer = None
+from dashboard import get_dashboard_data, HTML_TEMPLATE, create_server
 
 
 class TestGetDashboardData(unittest.TestCase):
@@ -97,7 +94,16 @@ class TestDashboardHTTP(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.server = HTTPServer(("127.0.0.1", 0), DashboardHandler)
+        cls.tmpdir = tempfile.mkdtemp(prefix="claude-usage-dashboard-")
+        cls.db_path = Path(cls.tmpdir) / "usage.db"
+        cls.projects_dir = Path(cls.tmpdir) / "projects"
+        cls.projects_dir.mkdir()
+
+        conn = sqlite3.connect(cls.db_path)
+        init_db(conn)
+        conn.close()
+
+        cls.server = create_server("127.0.0.1", 0, db_path=cls.db_path, projects_dir=cls.projects_dir)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever)
         cls.thread.daemon = True
@@ -106,6 +112,9 @@ class TestDashboardHTTP(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.server.shutdown()
+        cls.server.server_close()
+        cls.thread.join(timeout=2)
+        shutil.rmtree(cls.tmpdir, ignore_errors=True)
 
     def test_index_returns_html(self):
         url = f"http://127.0.0.1:{self.port}/"
@@ -132,6 +141,17 @@ class TestDashboardHTTP(unittest.TestCase):
             self.assertIn("new", data)
             self.assertIn("updated", data)
             self.assertIn("skipped", data)
+
+    def test_stalled_client_does_not_block_other_requests(self):
+        held_socket = socket.create_connection(("127.0.0.1", self.port), timeout=1)
+        held_socket.sendall(b"G")
+        try:
+            url = f"http://127.0.0.1:{self.port}/api/data"
+            with urllib.request.urlopen(url, timeout=2) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertIn("application/json", resp.headers["Content-Type"])
+        finally:
+            held_socket.close()
 
     def test_404_for_unknown_path(self):
         url = f"http://127.0.0.1:{self.port}/nonexistent"

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-04-21
+
+- Fix long-running dashboard hangs by switching the server to `ThreadingHTTPServer` and timing out stalled client sockets
+- Keep `/api/rescan` consistent with the dashboard's active database and `--projects-dir`, and block overlapping rescans
+- Add SQLite busy-timeout/WAL settings to reduce read-write contention once the dashboard serves concurrent requests
+- Isolate dashboard HTTP tests from the real `~/.claude/usage.db` and add a regression test for slow-client wedging
+
 ## 2026-04-09
 
 - Fix token counts inflated ~2x by deduplicating streaming events that share the same message ID

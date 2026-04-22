@@ -4,95 +4,128 @@ dashboard.py - Local web dashboard served on localhost:8080.
 
 import json
 import os
+import socket
 import sqlite3
-from http.server import HTTPServer, BaseHTTPRequestHandler
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from datetime import datetime
 
 DB_PATH = Path.home() / ".claude" / "usage.db"
+REQUEST_TIMEOUT_SECONDS = 15
+SQLITE_BUSY_TIMEOUT_MS = 5000
+
+
+def connect_db(db_path=DB_PATH):
+    db_path = Path(db_path)
+    conn = sqlite3.connect(db_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
+    return conn
+
+
+def related_db_paths(db_path):
+    return [
+        Path(db_path),
+        Path(f"{db_path}-wal"),
+        Path(f"{db_path}-shm"),
+    ]
+
+
+def remove_db_files(db_path):
+    for path in related_db_paths(db_path):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
 
 
 def get_dashboard_data(db_path=DB_PATH):
+    db_path = Path(db_path)
     if not db_path.exists():
         return {"error": "Database not found. Run: python cli.py scan"}
 
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
+    conn = None
+    try:
+        conn = connect_db(db_path)
 
-    # ── All models (for filter UI) ────────────────────────────────────────────
-    model_rows = conn.execute("""
-        SELECT COALESCE(model, 'unknown') as model
-        FROM turns
-        GROUP BY model
-        ORDER BY SUM(input_tokens + output_tokens) DESC
-    """).fetchall()
-    all_models = [r["model"] for r in model_rows]
+        # ── All models (for filter UI) ────────────────────────────────────────
+        model_rows = conn.execute("""
+            SELECT COALESCE(model, 'unknown') as model
+            FROM turns
+            GROUP BY model
+            ORDER BY SUM(input_tokens + output_tokens) DESC
+        """).fetchall()
+        all_models = [r["model"] for r in model_rows]
 
-    # ── Daily per-model, ALL history (client filters by range) ────────────────
-    daily_rows = conn.execute("""
-        SELECT
-            substr(timestamp, 1, 10)   as day,
-            COALESCE(model, 'unknown') as model,
-            SUM(input_tokens)          as input,
-            SUM(output_tokens)         as output,
-            SUM(cache_read_tokens)     as cache_read,
-            SUM(cache_creation_tokens) as cache_creation,
-            COUNT(*)                   as turns
-        FROM turns
-        GROUP BY day, model
-        ORDER BY day, model
-    """).fetchall()
+        # ── Daily per-model, ALL history (client filters by range) ────────────
+        daily_rows = conn.execute("""
+            SELECT
+                substr(timestamp, 1, 10)   as day,
+                COALESCE(model, 'unknown') as model,
+                SUM(input_tokens)          as input,
+                SUM(output_tokens)         as output,
+                SUM(cache_read_tokens)     as cache_read,
+                SUM(cache_creation_tokens) as cache_creation,
+                COUNT(*)                   as turns
+            FROM turns
+            GROUP BY day, model
+            ORDER BY day, model
+        """).fetchall()
 
-    daily_by_model = [{
-        "day":            r["day"],
-        "model":          r["model"],
-        "input":          r["input"] or 0,
-        "output":         r["output"] or 0,
-        "cache_read":     r["cache_read"] or 0,
-        "cache_creation": r["cache_creation"] or 0,
-        "turns":          r["turns"] or 0,
-    } for r in daily_rows]
+        daily_by_model = [{
+            "day":            r["day"],
+            "model":          r["model"],
+            "input":          r["input"] or 0,
+            "output":         r["output"] or 0,
+            "cache_read":     r["cache_read"] or 0,
+            "cache_creation": r["cache_creation"] or 0,
+            "turns":          r["turns"] or 0,
+        } for r in daily_rows]
 
-    # ── All sessions (client filters by range and model) ──────────────────────
-    session_rows = conn.execute("""
-        SELECT
-            session_id, project_name, first_timestamp, last_timestamp,
-            total_input_tokens, total_output_tokens,
-            total_cache_read, total_cache_creation, model, turn_count
-        FROM sessions
-        ORDER BY last_timestamp DESC
-    """).fetchall()
+        # ── All sessions (client filters by range and model) ──────────────────
+        session_rows = conn.execute("""
+            SELECT
+                session_id, project_name, first_timestamp, last_timestamp,
+                total_input_tokens, total_output_tokens,
+                total_cache_read, total_cache_creation, model, turn_count
+            FROM sessions
+            ORDER BY last_timestamp DESC
+        """).fetchall()
 
-    sessions_all = []
-    for r in session_rows:
-        try:
-            t1 = datetime.fromisoformat(r["first_timestamp"].replace("Z", "+00:00"))
-            t2 = datetime.fromisoformat(r["last_timestamp"].replace("Z", "+00:00"))
-            duration_min = round((t2 - t1).total_seconds() / 60, 1)
-        except Exception:
-            duration_min = 0
-        sessions_all.append({
-            "session_id":    r["session_id"][:8],
-            "project":       r["project_name"] or "unknown",
-            "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
-            "last_date":     (r["last_timestamp"] or "")[:10],
-            "duration_min":  duration_min,
-            "model":         r["model"] or "unknown",
-            "turns":         r["turn_count"] or 0,
-            "input":         r["total_input_tokens"] or 0,
-            "output":        r["total_output_tokens"] or 0,
-            "cache_read":    r["total_cache_read"] or 0,
-            "cache_creation": r["total_cache_creation"] or 0,
-        })
+        sessions_all = []
+        for r in session_rows:
+            try:
+                t1 = datetime.fromisoformat(r["first_timestamp"].replace("Z", "+00:00"))
+                t2 = datetime.fromisoformat(r["last_timestamp"].replace("Z", "+00:00"))
+                duration_min = round((t2 - t1).total_seconds() / 60, 1)
+            except Exception:
+                duration_min = 0
+            sessions_all.append({
+                "session_id":    r["session_id"][:8],
+                "project":       r["project_name"] or "unknown",
+                "last":          (r["last_timestamp"] or "")[:16].replace("T", " "),
+                "last_date":     (r["last_timestamp"] or "")[:10],
+                "duration_min":  duration_min,
+                "model":         r["model"] or "unknown",
+                "turns":         r["turn_count"] or 0,
+                "input":         r["total_input_tokens"] or 0,
+                "output":        r["total_output_tokens"] or 0,
+                "cache_read":    r["total_cache_read"] or 0,
+                "cache_creation": r["total_cache_creation"] or 0,
+            })
 
-    conn.close()
-
-    return {
-        "all_models":     all_models,
-        "daily_by_model": daily_by_model,
-        "sessions_all":   sessions_all,
-        "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-    }
+        return {
+            "all_models":     all_models,
+            "daily_by_model": daily_by_model,
+            "sessions_all":   sessions_all,
+            "generated_at":   datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+    except sqlite3.Error as exc:
+        return {"error": f"Database unavailable: {exc}"}
+    finally:
+        if conn is not None:
+            conn.close()
 
 
 HTML_TEMPLATE = r"""<!DOCTYPE html>
@@ -890,58 +923,108 @@ setInterval(loadData, 30000);
 """
 
 
+class DashboardServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
+    def __init__(self, server_address, handler_class, db_path=DB_PATH, projects_dir=None):
+        super().__init__(server_address, handler_class)
+        self.db_path = Path(db_path)
+        self.projects_dir = Path(projects_dir) if projects_dir else None
+        self.rescan_lock = threading.Lock()
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(REQUEST_TIMEOUT_SECONDS)
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            self.close_connection = True
+
     def log_message(self, format, *args):
         pass
 
+    def _send_bytes(self, status, content_type, body=b""):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if self.command == "HEAD" or not body:
+            return
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            pass
+
+    def _send_json(self, status, data):
+        body = json.dumps(data).encode("utf-8")
+        self._send_bytes(status, "application/json", body)
+
+    def _send_html(self, status, html):
+        self._send_bytes(status, "text/html; charset=utf-8", html.encode("utf-8"))
+
+    def do_HEAD(self):
+        self.do_GET()
+
     def do_GET(self):
+        db_path = getattr(self.server, "db_path", DB_PATH)
         if self.path in ("/", "/index.html"):
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.end_headers()
-            self.wfile.write(HTML_TEMPLATE.encode("utf-8"))
+            self._send_html(200, HTML_TEMPLATE)
 
         elif self.path == "/api/data":
-            data = get_dashboard_data()
-            body = json.dumps(data).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            data = get_dashboard_data(db_path=db_path)
+            status = 503 if data.get("error", "").startswith("Database unavailable:") else 200
+            self._send_json(status, data)
 
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send_bytes(404, "text/plain; charset=utf-8", b"Not found")
 
     def do_POST(self):
         if self.path == "/api/rescan":
-            # Full rebuild: delete DB and rescan from scratch
-            if DB_PATH.exists():
-                DB_PATH.unlink()
-            from scanner import scan
-            result = scan(verbose=False)
-            body = json.dumps(result).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            db_path = getattr(self.server, "db_path", DB_PATH)
+            projects_dir = getattr(self.server, "projects_dir", None)
+            lock = getattr(self.server, "rescan_lock", None)
+
+            acquired = lock.acquire(blocking=False) if lock else False
+            if lock and not acquired:
+                self._send_json(409, {"error": "Rescan already in progress"})
+                return
+
+            try:
+                remove_db_files(db_path)
+                from scanner import scan
+                result = scan(projects_dir=projects_dir, db_path=db_path, verbose=False)
+                self._send_json(200, result)
+            except Exception as exc:
+                self._send_json(500, {"error": f"Rescan failed: {exc}"})
+            finally:
+                if acquired:
+                    lock.release()
         else:
-            self.send_response(404)
-            self.end_headers()
+            self._send_bytes(404, "text/plain; charset=utf-8", b"Not found")
 
 
-def serve(host=None, port=None):
+def create_server(host, port, db_path=DB_PATH, projects_dir=None):
+    return DashboardServer((host, port), DashboardHandler, db_path=db_path, projects_dir=projects_dir)
+
+
+def serve(host=None, port=None, db_path=DB_PATH, projects_dir=None):
     host = host or os.environ.get("HOST", "localhost")
     port = port or int(os.environ.get("PORT", "8080"))
-    server = HTTPServer((host, port), DashboardHandler)
+    server = create_server(host, port, db_path=db_path, projects_dir=projects_dir)
     print(f"Dashboard running at http://{host}:{port}")
     print("Press Ctrl+C to stop.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nStopped.")
+    finally:
+        server.server_close()
 
 
 if __name__ == "__main__":
